@@ -1,0 +1,2 @@
+txn_no,txn_date,seller_id,buyer_id,seller_amount_fen,buyer_amount_fen,memo
+TX20261111,2026-11-25,C3001,C1001,3000000,3000000,恢复失败样例：C3001 不在归档旧树中

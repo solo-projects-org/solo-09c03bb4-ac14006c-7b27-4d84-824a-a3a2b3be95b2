@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS tree_versions (
     validation_message TEXT NOT NULL DEFAULT '',
     tree_hash          TEXT NOT NULL DEFAULT '',
     created_at         TEXT NOT NULL,
-    activated_at       TEXT
+    activated_at       TEXT,
+    -- 若本版由某个归档版本“恢复”而来，记录源版本号；归档版本身不再重建，
+    -- 以保证 ?v=<旧版号> 仍看到归档时点快照。
+    restored_from_version_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS org_nodes (
@@ -137,7 +140,17 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为旧库补齐新增列（纯增量，不重建表、不动历史底表）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(tree_versions)")}
+    if "restored_from_version_id" not in cols:
+        conn.execute(
+            "ALTER TABLE tree_versions ADD COLUMN restored_from_version_id INTEGER"
+        )
 
 
 def get_conn() -> sqlite3.Connection:

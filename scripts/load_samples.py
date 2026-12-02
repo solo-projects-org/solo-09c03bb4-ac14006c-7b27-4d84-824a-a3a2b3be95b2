@@ -6,6 +6,8 @@
   python scripts/load_samples.py --reset        # 删除旧库后重新播种
   python scripts/load_samples.py --if-empty     # 已有版本则跳过（容器入口用）
   python scripts/load_samples.py --stage-adjust # 额外把 V2 调组树暂存（不生效）
+  # 恢复演示可在网页版本页对已归档 V1 点“恢复生效”，再用
+  # samples/vouchers_restore_window.csv / vouchers_restore_bad_company.csv 构造恢复窗口与失败场景。
 """
 from __future__ import annotations
 

@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -306,28 +307,121 @@ def main() -> int:
           and g00["stats"]["subtree_eligible_fen"] == 91_450_000,
           "集团总部含下级抵销合计 9 笔 / 91,450,000 分，与全量一致")
 
-    # ---------- 7. 旧树 V1 底表仍可按原树查账 ----------
-    print("\n== 步骤8：切换后按原树 V1 版本查账（旧版底表保留） ==")
-    st, ghd_old = cli.get_json(f"/api/org/GHD?v={v1_id}")
-    check(st == 200 and ghd_old["stats"]["own_eligible_fen"] == 12_500_000
-          and ghd_old["stats"]["own_eligible_count"] == 1,
-          f"V1 快照中华东大区本级仍为 T1 1 笔 / 12,500,000 分（调组前归属）")
-    st, g00_old = cli.get_json(f"/api/org/G00?v={v1_id}")
-    check(g00_old["stats"]["own_eligible_fen"] == 47_800_000
-          and g00_old["stats"]["own_pending_count"] == 1,
-          f"V1 快照中集团本级为 T3+T4 47,800,000 分且 T7 仍待核（切换时点状态）")
+    # ---------- 7. 恢复归档树 V1：另起版号、旧快照不变 ----------
+    print("\n== 步骤8：恢复归档树 V1（另起版号重建各级底表，旧版链接保持归档快照） ==")
+    # V1 在切换到 V2 时归档，快照包含切换前已补报的 T6，但不含切换后的 T7 更正 / T8 补报：
+    # GHD-S 本级仍只有 T5（4.2M），T7 在 G00 本级仍为待核——这正是旧版链接应保持的归档时点。
+    st, v1_before = cli.get_json(f"/api/org/GHD-S?v={v1_id}")
+    check(st == 200 and v1_before["stats"]["own_eligible_fen"] == 4_200_000
+          and v1_before["stats"]["own_pending_count"] == 1,
+          f"恢复前 V1 归档快照 GHD-S 本级仅 T5 4,200,000 分、T8 仍待核（实际 "
+          f"{v1_before['stats']['own_eligible_fen']} 分 / 待核 {v1_before['stats']['own_pending_count']}）")
+    st, v1_g00_before = cli.get_json(f"/api/org/G00?v={v1_id}")
+    check(v1_g00_before["stats"]["own_eligible_fen"] == 47_800_000
+          and v1_g00_before["stats"]["own_pending_count"] == 1,
+          "恢复前 V1 归档快照 G00 本级 47,800,000 分且 T7 仍待核")
 
-    # ---------- 8. HTML 页面冒烟 ----------
-    print("\n== 步骤9：主要 HTML 页面冒烟与关键文案/金额 ==")
+    # 恢复期间照常查现行底表：并发读取应保持成功
+    read_errors = []
+
+    def _reader():
+        for _ in range(15):
+            s, o = cli.get_json("/api/overview")
+            if s != 200 or not o.get("ok"):
+                read_errors.append(s)
+
+    th = threading.Thread(target=_reader)
+    th.start()
+    st, body = cli.post_json(f"/api/tree/activate/{v1_id}")
+    res = json.loads(body.decode())
+    th.join()
+    check(st == 200 and res.get("ok"), f"恢复归档树 V1 成功 (HTTP {st})：{res.get('error', '')}")
+    check(not read_errors, f"恢复期间并发查询现行底表/看板共 15 次全部成功（失败 {len(read_errors)} 次）")
+    new_id = res.get("active_version_id")
+    check(res.get("restore") is True and isinstance(new_id, int) and new_id != v1_id,
+          f"恢复操作另起新版本号 V#{new_id}（来源 V#{v1_id}，旧版号不变）")
+    check(res.get("restored_from_version_id") == v1_id,
+          f"版本记录标记来源归档版 V#{res.get('restored_from_version_id')}")
+
+    st, ov = cli.get_json("/api/overview")
+    check(ov["active_version"]["version_id"] == new_id,
+          f"生效指针切到恢复版 V#{new_id}（实际 V#{ov['active_version']['version_id']}）")
+    check(ov["eligible_count"] == 9 and ov["eligible_fen"] == 91_450_000,
+          f"恢复版计入切换前全部补报/更正：9 笔 / 91,450,000 分（实际 {ov['eligible_count']} / {ov['eligible_fen']}）")
+
+    # 恢复版沿用 V1 组织结构：T1 回 GHD 本级、T4 回 G00 本级
+    st, ghd_new = cli.get_json(f"/api/org/GHD?v={new_id}")
+    check(ghd_new["stats"]["own_eligible_count"] == 1
+          and ghd_new["stats"]["own_eligible_fen"] == 12_500_000,
+          "恢复版沿用 V1 结构：T1 回到 GHD 本级 1 笔 / 12,500,000 分")
+    st, g00_new = cli.get_json(f"/api/org/G00?v={new_id}")
+    check(g00_new["stats"]["own_eligible_fen"] == 48_300_000,
+          f"恢复版 G00 本级含 T3+T4+T7 更正后 48,300,000 分（实际 {g00_new['stats']['own_eligible_fen']}）")
+    check(g00_new["stats"]["subtree_eligible_fen"] == 91_450_000,
+          "恢复版集团含下级合计 9 笔 / 91,450,000 分，各级底表一起生效")
+
+    # 旧版链接仍显示归档时点明细与合计
+    st, v1_after = cli.get_json(f"/api/org/GHD-S?v={v1_id}")
+    check(st == 200 and v1_after["stats"]["own_eligible_fen"] == 4_200_000
+          and v1_after["stats"]["own_pending_count"] == 1,
+          f"旧版链接 ?v={v1_id} 仍显示归档时点：GHD-S 本级仅 T5 4,200,000 分、T8 待核"
+          f"（未被恢复版回写；实际 {v1_after['stats']['own_eligible_fen']}）")
+    st, v1_g00_after = cli.get_json(f"/api/org/G00?v={v1_id}")
+    check(v1_g00_after["stats"]["own_eligible_fen"] == 47_800_000
+          and v1_g00_after["stats"]["own_pending_count"] == 1,
+          "旧版 G00 仍为归档快照 47,800,000 分且 T7 待核，明细未被归档后补报污染")
+    st, vl_active = cli.get_json("/api/vouchers")
+    by_no_active = {v["txn_no"]: v for v in vl_active["vouchers"]}
+    check(by_no_active["TX20261106"]["classify"] == "eligible",
+          f"现行凭证查询按恢复版出数：T6 已可抵销（实际 {by_no_active['TX20261106']['classify']}）")
+    st, page_v1 = cli.get_html(f"/org/G00?v={v1_id}")
+    check(st == 200 and "非生效版本" in page_v1, "旧版页面明确标注为非生效版本")
+
+    # ---------- 8. 恢复失败：归档旧树缺少凭证公司 -> 拒绝，继续现行底表 ----------
+    print("\n== 步骤9：恢复失败样例——归档后入库了旧树没有的公司，恢复被拒 ==")
+    st, body = cli.post_multipart(
+        "/api/vouchers/upload", {}, "voucher_file",
+        "vouchers_restore_bad_company.csv",
+        read_sample(args.samples, "vouchers_restore_bad_company.csv"),
+    )
+    bad_up = json.loads(body.decode())
+    check(st == 200 and bad_up.get("ok"), f"录入旧树缺失公司 C3001 的新凭证 (HTTP {st})")
+    st, ov = cli.get_json("/api/overview")
+    before_count, before_fen = ov["eligible_count"], ov["eligible_fen"]
+    st, versions_before = cli.get_json("/api/versions")
+    vcount_before = len(versions_before["versions"])
+    st, body = cli.post_json(f"/api/tree/activate/{v1_id}")
+    res = json.loads(body.decode())
+    err_last = (res.get("error") or "").splitlines()[0] if res.get("error") else ""
+    check(st == 422 and not res.get("ok") and "C3001" in res.get("error", "")
+          and "恢复" in err_last and "未恢复" in err_last,
+          f"归档树缺少凭证公司 C3001，恢复被拒 (HTTP {st})：{err_last}")
+    st, ov = cli.get_json("/api/overview")
+    check(ov["active_version"]["version_id"] == new_id,
+          f"恢复失败后继续使用现行底表 V#{new_id}（实际 V#{ov['active_version']['version_id']}）")
+    check(ov["eligible_count"] == before_count and ov["eligible_fen"] == before_fen,
+          f"恢复失败不改动现行底表数字（{before_count} 笔 / {before_fen} 分保持不变）")
+    st, v1_fail_link = cli.get_json(f"/api/org/G00?v={v1_id}")
+    check(v1_fail_link["stats"]["own_eligible_fen"] == 47_800_000,
+          "恢复失败后旧版链接仍显示归档时点快照 47,800,000 分")
+    st, versions_after = cli.get_json("/api/versions")
+    vids = {v["version_id"]: v for v in versions_after["versions"]}
+    check(len(versions_after["versions"]) == vcount_before and vids[v1_id]["status"] == "archived",
+          f"恢复失败不产生新版本记录（仍 {len(versions_after['versions'])} 个版本，V#{v1_id} 仍 archived）")
+    check(vids[new_id]["status"] == "active", f"恢复失败后现行底表 V#{new_id} 仍为生效中")
+
+    # ---------- 9. HTML 页面冒烟 ----------
+    print("\n== 步骤10：主要 HTML 页面冒烟与关键文案/金额 ==")
     page_checks = [
         ("/", ["核对看板", "914,500.00"]),
         ("/tree", ["各级底表", "914,500.00", "杭州制造"]),
-        ("/tree/versions", ["版本列表", "校验未通过", "生效中"]),
-        ("/org/G00", ["含下级抵销合计", "450,000.00", "本级明细"]),
-        ("/org/GHN-M", ["246,000.00", "东莞制造"]),
+        ("/tree/versions", ["版本列表", "校验未通过", "恢复版", "恢复生效", "已归档"]),
+        ("/org/G00", ["含下级抵销合计", "483,000.00", "本级明细"]),
+        ("/org/GHN-M", ["88,000.00", "东莞制造"]),
         ("/vouchers", ["TX20261108", "往来凭证"]),
         ("/vouchers/TX20261106/edit", ["补报", "88000.00"]),
         (f"/org/G00?v={v1_id}", ["非生效版本", "478,000.00"]),
+        (f"/org/G00?v={new_id}", ["恢复", "483,000.00"]),
     ]
     for path, needles in page_checks:
         status, html = cli.get_html(path)

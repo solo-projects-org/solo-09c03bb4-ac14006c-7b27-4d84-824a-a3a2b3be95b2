@@ -30,9 +30,17 @@
   - 校验 / 切换失败 → 回滚，生效指针与原底表不动，页面明确提示“继续按原树出数”；
   - 新树缺少任何已记账公司（凭证中出现过的编码）一律拒绝生效，落实“更换组织树须
     保留记账公司”；凭证与 `bookkeeping_companies` 登记簿独立于树，换版不删数据；
+  - **恢复归档树**：在版本页对已归档版本点「恢复生效」——沿用该归档树组织结构，
+    **另起新版本号**（`restored_from_version_id` 记录来源）在该版下生成全套各级底表
+    后生效；恢复版计入切换前已入库的全部补报 / 更正。归档版本自身 `recon_txn` /
+    `recon_node` 一行不重建，因此旧版链接 `/org/<node>?v=<旧版号>` 仍显示归档时点的
+    明细与合计；恢复切换期间现行底表照常可查、报账照常可提交；
+  - 恢复前置校验：切换时点凭证所用的公司必须全部仍在归档树中，缺失则拒绝恢复
+    （422 / 页面错误提示），继续按现行底表出数，且不产生本次恢复版；
   - 旧版本底表保留，`/org/<node>?v=<version_id>` 可按原树（或预览待生效树）查账。
 - **JSON API**：`/api/overview`、`/api/versions`、`/api/org/<node>`、`/api/vouchers`、
-  `/api/tree/upload`、`/api/tree/activate/<id>`、`/api/vouchers/upload`、`/healthz`。
+  `/api/tree/upload`、`/api/tree/activate/<id>`（对 archived 版本即“恢复”，返回
+  `restore=true` 与 `active_version_id`=新恢复版号）、`/api/vouchers/upload`、`/healthz`。
 
 ## 快速开始（Docker Compose，推荐）
 
@@ -54,7 +62,7 @@ docker compose exec web python scripts/load_samples.py --reset
 docker compose exec web python scripts/load_samples.py --reset --stage-adjust
 ```
 
-一键跑「调组中补报」端到端试跑（51 项断言，见 `交付报告.md`）：
+一键跑「调组中补报 + 恢复归档树」端到端试跑（72 项断言，见 `交付报告.md`）：
 
 ```bash
 docker compose exec web python scripts/demo_flow.py --base http://127.0.0.1:8000 \
@@ -71,7 +79,7 @@ python3 scripts/load_samples.py --reset             # 播种样例到 ./data/rec
 python3 run.py                                      # http://127.0.0.1:8000
 # 另一个终端：
 bash scripts/demo_walkthrough.sh
-python3 -m unittest discover -s tests -v            # 12 个测试
+python3 -m unittest discover -s tests -v            # 16 个测试
 ```
 
 环境变量：`DB_PATH`（SQLite 路径，默认 `./data/recon.db`）、`PERIOD_MONTH`（默认
@@ -88,7 +96,7 @@ python3 -m unittest discover -s tests -v            # 12 个测试
 | `parent_id` | 上级编码；根节点留空（`0/ROOT/无` 也视为根） |
 | `node_type` | 可选：`group/region/center/company/org` |
 
-要求：恰好一个根、上级必须存在、无环路；生效时所有凭证买卖方编码必须在树中。
+要求：恰好一个根、上级必须存在、无环路；生效 / 恢复时所有凭证买卖方编码必须在树中。
 
 ### 往来凭证 `samples/vouchers_2026-11.csv`
 
@@ -102,6 +110,8 @@ python3 -m unittest discover -s tests -v            # 12 个测试
 
 补报样例 `samples/vouchers_supplement.csv` 演示三种情形：`TX20261106` 买方补报
 8,800,000 分、`TX20261107` 买方更正为 500,000 分、`TX20261108` 卖方补报 2,300,000 分。
+恢复演示样例：`vouchers_restore_window.csv`（恢复窗口内新增交易）、
+`vouchers_restore_bad_company.csv`（录入归档旧树没有的公司，触发恢复拒绝）。
 
 调组样例 `samples/org_tree_v2_adjust.csv`：把 `C1002 杭州制造有限公司` 的上级从
 `GHD-M 华东制造中心` 改为 `GHN-M 华南制造中心`（14 个节点全部保留）。
@@ -124,6 +134,18 @@ T8 卖方缺报、T7 金额差 1,000 分。调组树 V2 暂存期间补报 T6 �
 再更正 T7、CSV 补报 T8 后，9 笔全部可抵销，全集团合计 **91,450,000 分 = 914,500.00 元**。
 切换后仍可通过 `/org/GHD?v=1` 查看 V1 旧底表（T1 当时仍在 GHD 本级）。
 
+### 恢复归档树演示
+
+在 `/tree/versions` 对已归档的 V1 点「恢复生效」：
+
+- 生成恢复版（如 V#5，`restored_from_version_id=1`），沿用 V1 组织结构（T1 回 GHD
+  本级），并按恢复时点全部凭证重算——已计入归档后补报的 T6、更正的 T7、补报的 T8，
+  故恢复版 9 笔 / 91,450,000 分，G00 本级 48,300,000 分、含下级 91,450,000 分；
+- 旧版链接 `/org/G00?v=1` 仍为归档时点快照：47,800,000 分、T7 待核，
+  `/org/GHD-S?v=1` 仅 T5 4,200,000 分、T8 待核（不会出现归档后才补的金额）；
+- 恢复期间现行底表可继续查询 / 报账；恢复失败（归档后入库了旧树没有的公司 C3001，
+  见 `samples/vouchers_restore_bad_company.csv`）返回 422 且生效指针不动、不生成恢复版。
+
 ## 目录结构
 
 ```
@@ -142,10 +164,10 @@ app/
 samples/             # V1/V2/坏树/初始凭证/补报 CSV
 scripts/
   load_samples.py    # 样例播种（--reset/--if-empty/--stage-adjust）
-  demo_flow.py       # 51 项断言的端到端 HTTP 试跑
+  demo_flow.py       # 端到端 HTTP 试跑（调组补报 + 归档树恢复/恢复失败）
   demo_walkthrough.sh# 一键等待 + 试跑包装
   docker-entrypoint.sh
-tests/test_app.py    # 12 个 unittest（纯逻辑 + Flask 测试客户端全流程）
+tests/test_app.py    # 16 个 unittest（纯逻辑 + Flask 测试客户端全流程 + 恢复语义）
 Dockerfile / docker-compose.yml / requirements.txt
 交付报告.md          # 功能清单、实测结果、待完成事项
 ```
@@ -156,6 +178,8 @@ Dockerfile / docker-compose.yml / requirements.txt
 - 金额全程整数分；页面元值用 `Decimal` 换算，避免浮点误差。
 - 底表分版本物化（`recon_txn` / `recon_node` 按 `version_id`）：生效换版是
   “先整版生成、再翻指针”的单事务；凭证写入后只重建**当前生效版本**底表；
-  历史版本快照保留用于按原树查账。
+  历史版本快照保留用于按原树查账。**恢复归档树不就地重建该版号**，而是复制组织结构
+  到新版本号后生成底表，旧版号快照永久不变；写锁内会复核凭证指纹，锁等待期间新入库
+  的补报 / 更正会在锁内重算计入恢复版。
 - 本工具为关账核对辅助：不做会计分录、不连接总账；抵销分录仍需在 ERP / 合并报表
   系统中按本工具给出的层级与金额落账。

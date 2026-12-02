@@ -184,6 +184,133 @@ class ReconServiceTests(unittest.TestCase):
         self.assertEqual(ov["stats"]["own_eligible_fen"], 48_300_000)  # 47.8M + 0.5M
 
 
+class RestoreArchivedTreeTests(unittest.TestCase):
+    """恢复归档树：另起版号、旧快照不变、纳入恢复前补报/更正、失败不生效。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "restore.db")
+        self.conn = db.connect(self.db_path)
+        db.init_schema(self.conn)
+        db.set_meta(self.conn, "period_month", "2026-11")
+        self.v1 = version_svc.stage_tree(
+            self.conn, "V1", "org_tree_v1.csv", sample_bytes("org_tree_v1.csv"))
+        version_svc.activate_version(self.conn, self.v1["version_id"])
+        voucher_svc.import_csv_rows(self.conn, VOUCHER_ROWS, "vouchers_2026-11.csv")
+        self.conn.commit()
+        # 归档时点快照：V1 生效，T6 缺报 -> GHN-M 本级可抵销 0
+        self.v1_id = self.v1["version_id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _stage_and_activate_v2(self):
+        v2 = version_svc.stage_tree(
+            self.conn, "V2", "v2.csv", sample_bytes("org_tree_v2_adjust.csv"))
+        self.assertTrue(v2["ok"], v2["errors"])
+        result = version_svc.activate_version(self.conn, v2["version_id"])
+        self.conn.commit()
+        return v2["version_id"], result
+
+    def _supplement_t6(self):
+        voucher_svc.save_web_voucher(self.conn, {
+            "txn_no": "TX20261106", "txn_date": "2026-11-15",
+            "seller_id": "C2002", "buyer_id": "C2003",
+            "seller_name": None, "buyer_name": None,
+            "seller_amount_fen": 8_800_000, "buyer_amount_fen": 8_800_000,
+            "memo": "恢复前补报",
+        })
+        self.conn.commit()
+
+    def _restore(self, source_id):
+        result = version_svc.restore_version(self.conn, source_id)
+        self.conn.commit()
+        return result
+
+    def test_restore_uses_new_version_and_keeps_archive_snapshot(self):
+        v2_id, _ = self._stage_and_activate_v2()
+        # 归档后补报 T6，V1 旧快照不能被就地重算
+        self._supplement_t6()
+        old_view = recon.get_org_view(self.conn, self.v1_id, "GHN-M")
+        self.assertEqual(old_view["stats"]["own_eligible_count"], 0,
+                         "归档版 V1 的底表被就地重算了")
+
+        # 恢复 V1：另起版号，底表计入 T6
+        restored = self._restore(self.v1_id)
+        new_id = restored["version_id"]
+        self.assertNotEqual(new_id, self.v1_id)
+        self.assertEqual(restored["restored_from_version_id"], self.v1_id)
+        self.assertEqual(restored["summary"]["eligible_count"], 7)
+
+        new_view = recon.get_org_view(self.conn, new_id, "GHN-M")
+        self.assertEqual(new_view["stats"]["own_eligible_count"], 1)
+        self.assertEqual(new_view["stats"]["own_eligible_fen"], 8_800_000)
+        # 恢复版沿用 V1 的组织结构：T1 仍归 GHD
+        ghd = recon.get_org_view(self.conn, new_id, "GHD")
+        self.assertEqual(ghd["stats"]["own_eligible_fen"], 12_500_000)
+        # 旧快照仍是归档时点：GHD 12.5M、G00 47.8M 且 T7 待核
+        old_g00 = recon.get_org_view(self.conn, self.v1_id, "G00")
+        self.assertEqual(old_g00["stats"]["own_eligible_fen"], 47_800_000)
+        self.assertEqual(old_g00["stats"]["own_pending_count"], 1)
+
+        active = recon.get_active_version(self.conn)
+        self.assertEqual(active["version_id"], new_id)
+        versions = {
+            r["version_id"]: r for r in self.conn.execute(
+                "SELECT * FROM tree_versions").fetchall()
+        }
+        self.assertEqual(versions[self.v1_id]["status"], "archived")
+        self.assertEqual(versions[v2_id]["status"], "archived")
+        self.assertEqual(versions[new_id]["status"], "active")
+
+    def test_restore_refused_when_archive_tree_missing_voucher_company(self):
+        v2_id, _ = self._stage_and_activate_v2()
+        rows, errs = tree_svc.parse_voucher_csv(
+            sample_bytes("vouchers_restore_bad_company.csv"))
+        self.assertEqual(errs, [])
+        voucher_svc.import_csv_rows(self.conn, rows, "bad_company.csv")
+        self.conn.commit()
+        before = recon.get_active_version(self.conn)
+        vcount = self.conn.execute(
+            "SELECT COUNT(*) c FROM tree_versions").fetchone()["c"]
+        with self.assertRaises(version_svc.TreeSwitchError) as ctx:
+            version_svc.restore_version(self.conn, self.v1_id)
+        self.conn.rollback()
+        self.assertIn("C3001", str(ctx.exception))
+        self.assertEqual(recon.get_active_version(self.conn)["version_id"], before["version_id"])
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) c FROM tree_versions").fetchone()["c"], vcount)
+        # 恢复失败不产生恢复版，现行底表数字不变
+        self.assertEqual(
+            recon.get_org_view(self.conn, before["version_id"], "G00")["stats"]["own_eligible_fen"],
+            44_500_000,
+        )
+
+    def test_activate_staged_version_still_unrestored(self):
+        """普通暂存版生效不写 restored_from 标记。"""
+        v2_id, result = self._stage_and_activate_v2()
+        self.assertIsNone(result["restored_from_version_id"])
+        row = recon.get_version(self.conn, v2_id)
+        self.assertIsNone(row["restored_from_version_id"])
+
+    def test_repeated_restore_keeps_snapshot_and_label(self):
+        """连续恢复两次：每次都另起版号，归档快照始终不变，标签不层层叠加。"""
+        v2_id, _ = self._stage_and_activate_v2()
+        self._supplement_t6()
+        first = self._restore(self.v1_id)
+        second = self._restore(self.v1_id)
+        self.assertEqual(first["version_id"], v2_id + 1)
+        self.assertEqual(second["version_id"], v2_id + 2)
+        row = recon.get_version(self.conn, second["version_id"])
+        self.assertEqual(row["restored_from_version_id"], self.v1_id)
+        self.assertEqual(row["label"].count("（恢复生效，来源 V"), 1)
+        self.assertEqual(
+            recon.get_org_view(self.conn, self.v1_id, "GHN-M")["stats"]["own_eligible_count"], 0
+        )
+        self.assertEqual(second["summary"]["eligible_count"], 7)
+
+
 class HttpFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

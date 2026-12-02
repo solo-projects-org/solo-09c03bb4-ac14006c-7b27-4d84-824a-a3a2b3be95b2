@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>组织树版本与调组换版</h1>
-    <div class="sub">上传新树先暂存校验；生效时各级底表整版切换，失败自动回滚继续按原树出数</div>
+    <div class="sub">上传新树先暂存校验；生效时各级底表整版切换，失败自动回滚继续按原树出数；归档树可“恢复生效”到新版本号</div>
   </div>
   <div class="head-actions">
     <a class="btn btn-secondary" href="{{ url_for('main.tree_browser') }}">返回逐级底表</a>
@@ -55,7 +55,11 @@
     <ul class="small" style="margin:0;padding-left:18px;color:#334155">
       <li>暂存期间：正式页面与 API 全部继续读<b>当前生效树</b>，报账 / 补报 / 更正照常并即时重算原树底表。</li>
       <li>点“生效”：单事务内用截至当时的最新凭证生成新树全部节点底表，再翻转生效指针——各级底表一起换版。</li>
-      <li>校验失败、环路、上级缺失或丢失记账公司：回滚，生效树与底表不变。</li>
+      <li>“恢复生效”（已归档版本）：沿用归档树组织结构，<b>另起新版本号</b>生成各级底表后生效；<br>
+        归档版本身的底表与旧版链接（<span class="code-chip">?v=旧版号</span>）保持归档时点明细与合计不变；
+        恢复版计入切换前已入库的全部补报 / 更正。</li>
+      <li>恢复前置校验：切换时点凭证所用的公司必须全部仍在归档树中，缺失则拒绝恢复并继续按现行底表出数。</li>
+      <li>校验失败、环路、上级缺失或丢失记账公司：回滚，生效树与底表不变，也不留下本次恢复版。</li>
       <li>旧版本及其底表保留，可通过“预览 / 查看”按原树查账。</li>
     </ul>
   </div>
@@ -74,7 +78,13 @@
       <tbody>
       {% for v in versions %}
         <tr>
-          <td class="mono"><b>V{{ v.version_id }}</b><br><span class="muted small">{{ v.tree_hash }}</span></td>
+          <td class="mono">
+            <b>V{{ v.version_id }}</b><br><span class="muted small">{{ v.tree_hash }}</span>
+            {% if v.restored_from_version_id %}
+              <div class="small"><span class="badge badge-staged">恢复版</span>
+                <span class="muted">来源 V{{ v.restored_from_version_id }}</span></div>
+            {% endif %}
+          </td>
           <td>{{ v.label }}<br><span class="muted small">{{ v.source_filename or '—' }}</span></td>
           <td class="num">{{ v.node_count }}</td>
           <td><span class="badge badge-{{ v.status }}">{{ {'active':'生效中','staged':'待生效','archived':'已归档'}.get(v.status, v.status) }}</span></td>
@@ -92,7 +102,15 @@
             <a class="btn btn-sm btn-secondary" href="{{ url_for('main.tree_preview', vid=v.version_id) }}">
               {{ '查看本版底表' if v.status == 'active' else '预览测算' }}
             </a>
-            {% if v.status != 'active' %}
+            {% if v.status == 'archived' %}
+              <form class="inline" method="post" action="{{ url_for('main.tree_activate', vid=v.version_id) }}"
+                    onsubmit="return confirm('确认恢复归档树 V{{ v.version_id }}「{{ v.label }}」？\\n将沿用其组织结构、另起新版本号，按当前最新凭证重建各级底表后生效；\\n旧版 V{{ v.version_id }} 仍保持归档时点快照。');">
+                <button class="btn btn-sm" type="submit"
+                        {{ 'disabled title="当前生效版已由该归档树恢复，无需重复恢复"' if active and active.restored_from_version_id == v.version_id else '' }}>
+                  恢复生效
+                </button>
+              </form>
+            {% elif v.status != 'active' %}
               <form class="inline" method="post" action="{{ url_for('main.tree_activate', vid=v.version_id) }}"
                     onsubmit="return confirm('确认将 V{{ v.version_id }}「{{ v.label }}」设为生效树？\\n各级底表将整版切换并纳入最新凭证。');">
                 <button class="btn btn-sm {{ '' if v.validation_ok else 'btn-danger' }}" type="submit" {{ '' if v.validation_ok else 'disabled title="校验未通过，不能生效"' }}>

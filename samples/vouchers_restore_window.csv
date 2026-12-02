@@ -1,0 +1,2 @@
+txn_no,txn_date,seller_id,buyer_id,seller_amount_fen,buyer_amount_fen,memo
+TX20261110,2026-11-24,C2001,C2002,5000000,5000000,恢复窗口内入库的新交易（恢复后应计入恢复版）

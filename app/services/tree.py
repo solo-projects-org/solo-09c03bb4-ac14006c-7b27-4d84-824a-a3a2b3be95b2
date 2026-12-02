@@ -256,7 +256,7 @@ def validate_tree(nodes: list[dict], voucher_company_ids=None) -> tuple[list[str
     missing_companies = sorted(used - ids)
     if missing_companies:
         errors.append(
-            "新树缺少已记账公司（更换组织树必须保留记账公司及其凭证）："
+            "该组织树缺少已记账公司（更换/恢复组织树必须保留记账公司及其凭证）："
             + "、".join(missing_companies)
         )
 

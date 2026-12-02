@@ -25,6 +25,7 @@
 {% if view.version.status != 'active' %}
   <div class="banner banner-info">
     正在查看<b>非生效版本 V{{ view.version.version_id }}</b>
+    {% if view.version.restored_from_version_id %}（由归档版 V{{ view.version.restored_from_version_id }} 恢复）{% endif %}
     {% if view.preview %}（新树尚未生效，以下为按该树与当前最新凭证的<b>预览测算</b>，未影响正式出数）{% endif %}。
     正式核对出数仍以当前生效树为准。
     {% if view.version.status == 'staged' %}<a href="{{ url_for('main.tree_versions') }}">去生效 / 校验 →</a>{% endif %}

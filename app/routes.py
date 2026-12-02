@@ -131,8 +131,9 @@ def tree_versions():
     company_ids = [r["company_id"] for r in conn.execute(
         "SELECT company_id FROM bookkeeping_companies ORDER BY company_id"
     ).fetchall()]
+    active = recon.get_active_version(conn)
     return render_template(
-        "tree_versions.html", versions=versions,
+        "tree_versions.html", versions=versions, active=active,
         company_count=company_count, company_ids=company_ids,
     )
 
@@ -185,25 +186,46 @@ def tree_upload():
 @bp.post("/tree/activate/<int:vid>")
 def tree_activate(vid: int):
     conn = db.get_conn()
+    source = recon.get_version(conn, vid)
+    restoring = bool(source and source["status"] == "archived")
     try:
         result = version_svc.activate_version(conn, vid)
         conn.commit()
     except version_svc.TreeSwitchError as exc:
         conn.rollback()
-        flash(f"换树失败，事务已回滚，继续按原树出数。\n{exc}", "error")
+        flash(
+            ("恢复失败，事务已回滚，继续按现行底表出数。" if restoring
+             else "换树失败，事务已回滚，继续按原树出数。") + f"\n{exc}",
+            "error",
+        )
         return redirect(url_for("main.tree_versions"))
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
-        flash(f"换树时发生异常，已回滚并继续按原树出数：{exc}", "error")
+        flash(
+            ("恢复时发生异常，已回滚并继续按现行底表出数：" if restoring
+             else "换树时发生异常，已回滚并继续按原树出数：") + str(exc),
+            "error",
+        )
         return redirect(url_for("main.tree_versions"))
 
     s = result["summary"]
-    flash(
-        f"组织树已切换到 V#{vid}，各级底表已一起换版，并计入截至切换时已入仓的最新凭证。"
-        f"当前共 {s['total']} 笔：可抵销 {s['eligible_count']} 笔 / "
-        f"{format_yuan(s['eligible_fen'])} 元，待核 {s['pending_count']} 笔。",
-        "success",
-    )
+    new_vid = result["version_id"]
+    if restoring:
+        flash(
+            f"已恢复归档树 V{vid} 的组织结构，并另起版号 V#{new_vid} 生成各级底表后生效；"
+            f"旧版 V{vid} 的底表保持归档时点快照不变。"
+            f"恢复版已计入切换前入库的最新补报/更正：共 {s['total']} 笔，可抵销 "
+            f"{s['eligible_count']} 笔 / {format_yuan(s['eligible_fen'])} 元，"
+            f"待核 {s['pending_count']} 笔。",
+            "success",
+        )
+    else:
+        flash(
+            f"组织树已切换到 V#{new_vid}，各级底表已一起换版，并计入截至切换时已入仓的最新凭证。"
+            f"当前共 {s['total']} 笔：可抵销 {s['eligible_count']} 笔 / "
+            f"{format_yuan(s['eligible_fen'])} 元，待核 {s['pending_count']} 笔。",
+            "success",
+        )
     return redirect(url_for("main.tree_browser"))
 
 
@@ -497,16 +519,26 @@ def api_tree_upload():
 @bp.post("/api/tree/activate/<int:vid>")
 def api_tree_activate(vid: int):
     conn = db.get_conn()
+    source = recon.get_version(conn, vid)
+    restoring = bool(source and source["status"] == "archived")
     try:
         result = version_svc.activate_version(conn, vid)
         conn.commit()
     except version_svc.TreeSwitchError as exc:
         conn.rollback()
-        return jsonify({"ok": False, "error": str(exc)}), 422
+        return jsonify({"ok": False, "restore": restoring, "error": str(exc)}), 422
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
-        return jsonify({"ok": False, "error": f"换树异常，已继续按原树出数：{exc}"}), 500
-    return jsonify({"ok": True, "active_version_id": vid, "result": result})
+        prefix = "恢复异常，已继续按现行底表出数：" if restoring else "换树异常，已继续按原树出数："
+        return jsonify({"ok": False, "restore": restoring, "error": prefix + str(exc)}), 500
+    return jsonify({
+        "ok": True,
+        "restore": restoring,
+        "active_version_id": result["version_id"],
+        "source_version_id": vid if restoring else None,
+        "restored_from_version_id": result.get("restored_from_version_id"),
+        "result": result,
+    })
 
 
 @bp.post("/api/vouchers/upload")
